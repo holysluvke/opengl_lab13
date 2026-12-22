@@ -1,15 +1,18 @@
 #include "textured_model.hpp"
 
+#include <SFML/System/Clock.hpp>
 #include <SFML/Window.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,26 +22,28 @@
 
 namespace
 {
-// Вершинный шейдер задаёт фиксированный ракурс в три четверти и передаёт UV дальше.
+using Mat4 = std::array<float, 16>;
+using Vec3 = std::array<float, 3>;
+
+constexpr float pi = 3.14159265358979323846f;
+
+// Итоговый шейдер использует одну и ту же геометрию для всех экземпляров.
 constexpr char vertexSource[] = R"glsl(
 #version 330 core
 layout (location = 0) in vec3 position;
 layout (location = 1) in vec2 uv;
-uniform vec4 uFrame;
-uniform float uAspect;
+uniform mat4 uProjection;
+uniform mat4 uView;
+uniform mat4 uModel;
 out vec2 textureUv;
 
 void main()
 {
-    vec3 tilted = mat3(0.765, 0.326, 0.556,
-                       0.000, 0.863, -0.505,
-                       0.644, -0.386, -0.660) * ((position - uFrame.xyz) * uFrame.w);
-    gl_Position = vec4(tilted.x * uAspect, tilted.yz, 1.0);
+    gl_Position = uProjection * uView * uModel * vec4(position, 1.0);
     textureUv = uv;
 }
 )glsl";
 
-// Фрагментный шейдер берёт цвет из текстуры по интерполированным UV.
 constexpr char fragmentSource[] = R"glsl(
 #version 330 core
 in vec2 textureUv;
@@ -51,42 +56,201 @@ void main()
 }
 )glsl";
 
-GLuint createProgram()
+// Отдельный простой шейдер рисует тонкие направляющие орбит без текстуры.
+constexpr char orbitVertexSource[] = R"glsl(
+#version 330 core
+layout (location = 0) in vec3 position;
+uniform mat4 uProjection;
+uniform mat4 uView;
+
+void main()
+{
+    gl_Position = uProjection * uView * vec4(position, 1.0);
+}
+)glsl";
+
+constexpr char orbitFragmentSource[] = R"glsl(
+#version 330 core
+uniform vec4 uColor;
+out vec4 fragmentColor;
+
+void main()
+{
+    fragmentColor = uColor;
+}
+)glsl";
+
+GLuint compileShader(GLenum type, const char* source, const char* label)
+{
+    const GLuint shader = glCreateShader(type);
+    if (shader == 0)
+        throw std::runtime_error(std::string("Cannot create ") + label + " shader");
+
+    glShaderSource(shader, 1, &source, nullptr);
+    glCompileShader(shader);
+
+    GLint compiled = GL_FALSE;
+    glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (compiled != GL_TRUE)
+    {
+        char log[2048]{};
+        glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
+        glDeleteShader(shader);
+        throw std::runtime_error(std::string("Cannot compile ") + label + " shader: " + log);
+    }
+    return shader;
+}
+
+GLuint createProgram(const char* vertex, const char* fragment, const char* label)
 {
     const GLuint program = glCreateProgram();
-    const auto attach = [program](GLenum type, const char* source)
+    if (program == 0)
+        throw std::runtime_error(std::string("Cannot create ") + label + " program");
+
+    GLuint vertexShader = 0;
+    GLuint fragmentShader = 0;
+    try
     {
-        const GLuint shader = glCreateShader(type);
-        glShaderSource(shader, 1, &source, nullptr);
-        glCompileShader(shader);
+        vertexShader = compileShader(GL_VERTEX_SHADER, vertex, label);
+        fragmentShader = compileShader(GL_FRAGMENT_SHADER, fragment, label);
+    }
+    catch (...)
+    {
+        if (vertexShader != 0)
+            glDeleteShader(vertexShader);
+        if (fragmentShader != 0)
+            glDeleteShader(fragmentShader);
+        glDeleteProgram(program);
+        throw;
+    }
 
-        GLint compiled = GL_FALSE;
-        glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
-        if (compiled != GL_TRUE)
-        {
-            char log[1024]{};
-            glGetShaderInfoLog(shader, sizeof(log), nullptr, log);
-            std::cerr << log << '\n';
-        }
-        glAttachShader(program, shader);
-        glDeleteShader(shader);
-    };
-
-    // Собираем оба шейдера в одну программу OpenGL.
-    attach(GL_VERTEX_SHADER, vertexSource);
-    attach(GL_FRAGMENT_SHADER, fragmentSource);
+    glAttachShader(program, vertexShader);
+    glAttachShader(program, fragmentShader);
     glLinkProgram(program);
+    glDeleteShader(vertexShader);
+    glDeleteShader(fragmentShader);
 
     GLint linked = GL_FALSE;
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (linked != GL_TRUE)
     {
-        char log[1024]{};
+        char log[2048]{};
         glGetProgramInfoLog(program, sizeof(log), nullptr, log);
         glDeleteProgram(program);
-        throw std::runtime_error(std::string("Cannot link preview shaders: ") + log);
+        throw std::runtime_error(std::string("Cannot link ") + label + " program: " + log);
     }
     return program;
+}
+
+Mat4 identityMatrix()
+{
+    Mat4 result{};
+    result[0] = result[5] = result[10] = result[15] = 1.0f;
+    return result;
+}
+
+// Матрицы хранятся в формате column-major, который ожидает OpenGL.
+Mat4 multiply(const Mat4& left, const Mat4& right)
+{
+    Mat4 result{};
+    for (std::size_t column = 0; column < 4; ++column)
+        for (std::size_t row = 0; row < 4; ++row)
+            for (std::size_t k = 0; k < 4; ++k)
+                result[column * 4 + row] += left[k * 4 + row] * right[column * 4 + k];
+    return result;
+}
+
+Mat4 translationMatrix(float x, float y, float z)
+{
+    Mat4 result = identityMatrix();
+    result[12] = x;
+    result[13] = y;
+    result[14] = z;
+    return result;
+}
+
+Mat4 scaleMatrix(float scale)
+{
+    Mat4 result{};
+    result[0] = result[5] = result[10] = scale;
+    result[15] = 1.0f;
+    return result;
+}
+
+Mat4 rotationYMatrix(float angle)
+{
+    Mat4 result = identityMatrix();
+    const float cosine = std::cos(angle);
+    const float sine = std::sin(angle);
+    result[0] = cosine;
+    result[2] = -sine;
+    result[8] = sine;
+    result[10] = cosine;
+    return result;
+}
+
+Mat4 perspectiveMatrix(float verticalFov, float aspect, float nearPlane, float farPlane)
+{
+    const float f = 1.0f / std::tan(verticalFov * 0.5f);
+    Mat4 result{};
+    result[0] = f / aspect;
+    result[5] = f;
+    result[10] = (farPlane + nearPlane) / (nearPlane - farPlane);
+    result[11] = -1.0f;
+    result[14] = (2.0f * farPlane * nearPlane) / (nearPlane - farPlane);
+    return result;
+}
+
+float dot(const Vec3& a, const Vec3& b)
+{
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+Vec3 subtract(const Vec3& a, const Vec3& b)
+{
+    return {a[0] - b[0], a[1] - b[1], a[2] - b[2]};
+}
+
+Vec3 cross(const Vec3& a, const Vec3& b)
+{
+    return {a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0]};
+}
+
+Vec3 normalized(const Vec3& value)
+{
+    const float length = std::sqrt(dot(value, value));
+    if (length <= 0.0f || !std::isfinite(length))
+        throw std::runtime_error("Invalid camera direction");
+    return {value[0] / length, value[1] / length, value[2] / length};
+}
+
+Mat4 lookAtMatrix(const Vec3& eye, const Vec3& target, const Vec3& worldUp)
+{
+    const Vec3 forward = normalized(subtract(target, eye));
+    const Vec3 side = normalized(cross(forward, worldUp));
+    const Vec3 up = cross(side, forward);
+
+    Mat4 result = identityMatrix();
+    result[0] = side[0];
+    result[4] = side[1];
+    result[8] = side[2];
+    result[12] = -dot(side, eye);
+    result[1] = up[0];
+    result[5] = up[1];
+    result[9] = up[2];
+    result[13] = -dot(up, eye);
+    result[2] = -forward[0];
+    result[6] = -forward[1];
+    result[10] = -forward[2];
+    result[14] = dot(forward, eye);
+    return result;
+}
+
+void uploadMatrix(GLint location, const Mat4& matrix)
+{
+    glUniformMatrix4fv(location, 1, GL_FALSE, matrix.data());
 }
 
 // При сборке папка assets копируется рядом с исполняемым файлом.
@@ -117,18 +281,116 @@ std::array<float, 4> modelFrame(const ObjMesh& mesh)
         }
     }
 
-    // Центрируем модель и подбираем масштаб по её размерам.
+    // Центрируем исходную геометрию и приводим её радиус к единичному масштабу.
     std::array<float, 4> frame{};
     for (std::size_t axis = 0; axis < low.size(); ++axis)
         frame[axis] = 0.5f * low[axis] + 0.5f * high[axis];
     const float radius = std::hypot(high[0] - frame[0], high[1] - frame[1], high[2] - frame[2]);
-    if (radius <= 0 || !std::isfinite(radius))
+    if (radius <= 0.0f || !std::isfinite(radius))
         throw std::runtime_error("Model dimensions are out of range");
     frame[3] = 0.95f / radius;
     if (!std::isfinite(frame[3]))
         throw std::runtime_error("Model dimensions are out of range");
     return frame;
 }
+
+struct Body
+{
+    float size;
+    float orbitRadius;
+    float initialOrbitAngle;
+    float orbitSpeed;
+    float initialSpinAngle;
+    float spinSpeed;
+};
+
+// Центральный экземпляр и пять спутников имеют независимые параметры движения.
+constexpr std::array<Body, 6> bodies{{
+    {1.55f,  0.0f, 0.00f,  0.00f, 0.00f,  0.52f},
+    {0.48f,  3.25f, 0.35f, 0.92f, 0.20f,  1.75f},
+    {0.38f,  4.95f, 1.82f, 0.63f, 0.85f, -1.32f},
+    {0.43f,  6.75f, 3.08f, 0.47f, 1.70f,  1.08f},
+    {0.31f,  8.65f, 4.42f, 0.36f, 2.45f, -1.63f},
+    {0.36f, 10.55f, 5.61f, 0.28f, 3.05f,  1.41f}
+}};
+
+class OrbitRenderer
+{
+public:
+    OrbitRenderer()
+    {
+        program_ = createProgram(orbitVertexSource, orbitFragmentSource, "orbit");
+        projectionLocation_ = glGetUniformLocation(program_, "uProjection");
+        viewLocation_ = glGetUniformLocation(program_, "uView");
+        colorLocation_ = glGetUniformLocation(program_, "uColor");
+
+        constexpr GLsizei segments = 160;
+        std::vector<float> vertices;
+        vertices.reserve((bodies.size() - 1) * static_cast<std::size_t>(segments) * 3);
+        for (std::size_t bodyIndex = 1; bodyIndex < bodies.size(); ++bodyIndex)
+        {
+            const GLint first = static_cast<GLint>(vertices.size() / 3);
+            const float radius = bodies[bodyIndex].orbitRadius;
+            for (GLsizei segment = 0; segment < segments; ++segment)
+            {
+                const float angle = 2.0f * pi * static_cast<float>(segment) / static_cast<float>(segments);
+                vertices.push_back(std::cos(angle) * radius);
+                vertices.push_back(-0.08f);
+                vertices.push_back(std::sin(angle) * radius);
+            }
+            rings_.push_back({first, segments});
+        }
+
+        glGenVertexArrays(1, &vao_);
+        glGenBuffers(1, &buffer_);
+        glBindVertexArray(vao_);
+        glBindBuffer(GL_ARRAY_BUFFER, buffer_);
+        glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+                     vertices.data(), GL_STATIC_DRAW);
+        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), nullptr);
+        glEnableVertexAttribArray(0);
+        glBindVertexArray(0);
+        glBindBuffer(GL_ARRAY_BUFFER, 0);
+    }
+
+    ~OrbitRenderer()
+    {
+        glDeleteBuffers(1, &buffer_);
+        glDeleteVertexArrays(1, &vao_);
+        glDeleteProgram(program_);
+    }
+
+    OrbitRenderer(const OrbitRenderer&) = delete;
+    OrbitRenderer& operator=(const OrbitRenderer&) = delete;
+
+    void draw(const Mat4& projection, const Mat4& view) const
+    {
+        glUseProgram(program_);
+        uploadMatrix(projectionLocation_, projection);
+        uploadMatrix(viewLocation_, view);
+        glUniform4f(colorLocation_, 0.24f, 0.37f, 0.52f, 1.0f);
+        glBindVertexArray(vao_);
+        glLineWidth(1.4f);
+        for (const auto& ring : rings_)
+            glDrawArrays(GL_LINE_LOOP, ring.first, ring.count);
+        glBindVertexArray(0);
+    }
+
+private:
+    struct Ring
+    {
+        GLint first;
+        GLsizei count;
+    };
+
+    GLuint program_ = 0;
+    GLuint vao_ = 0;
+    GLuint buffer_ = 0;
+    GLint projectionLocation_ = -1;
+    GLint viewLocation_ = -1;
+    GLint colorLocation_ = -1;
+    std::vector<Ring> rings_;
+};
 
 #ifdef _WIN32
 constexpr int loadButtonId = 1;
@@ -163,39 +425,68 @@ std::filesystem::path chooseFile(HWND owner, const wchar_t* title, const wchar_t
 }
 #endif
 
-void showModel(sf::Window& window, const std::filesystem::path& assets)
+void showScene(sf::Window& window, const std::filesystem::path& assets)
 {
-    const GLuint program = createProgram();
+    const GLuint program = createProgram(vertexSource, fragmentSource, "scene");
     glUseProgram(program);
-    // Значение сэмплера 0 соответствует текстурному блоку GL_TEXTURE0.
-    glUniform1i(glGetUniformLocation(program, "uTexture"), 0);
-    // Проверка глубины оставляет видимыми ближайшие поверхности самолёта.
+
+    const GLint textureLocation = glGetUniformLocation(program, "uTexture");
+    const GLint projectionLocation = glGetUniformLocation(program, "uProjection");
+    const GLint viewLocation = glGetUniformLocation(program, "uView");
+    const GLint modelLocation = glGetUniformLocation(program, "uModel");
+    glUniform1i(textureLocation, 0);
+
     glEnable(GL_DEPTH_TEST);
-    glClearColor(0.055f, 0.082f, 0.13f, 1.0f);
-    const auto size = window.getSize();
+    glDepthFunc(GL_LESS);
+    glDisable(GL_CULL_FACE);
+    glClearColor(0.025f, 0.045f, 0.085f, 1.0f);
+
+    // Камера остаётся в одной точке на протяжении всей демонстрации.
+    const Mat4 view = lookAtMatrix({0.0f, 18.0f, 27.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
 #ifdef _WIN32
     constexpr int toolbarHeight = 48;
 #else
     constexpr int toolbarHeight = 0;
 #endif
-    const auto viewportHeight = static_cast<GLsizei>(size.y) - toolbarHeight;
-    glViewport(0, 0, static_cast<GLsizei>(size.x), viewportHeight);
-    glUniform1f(glGetUniformLocation(program, "uAspect"),
-                static_cast<float>(viewportHeight) / static_cast<float>(size.x));
+    Mat4 projection = identityMatrix();
+    const auto updateViewport = [&](unsigned int width, unsigned int height)
+    {
+        const GLsizei viewportWidth = static_cast<GLsizei>(std::max(1u, width));
+        const unsigned int reservedHeight = static_cast<unsigned int>(toolbarHeight);
+        const unsigned int availableHeight = height > reservedHeight ? height - reservedHeight : 1u;
+        const GLsizei viewportHeight = static_cast<GLsizei>(std::max(1u, availableHeight));
+        glViewport(0, 0, viewportWidth, viewportHeight);
+        const float aspect = static_cast<float>(viewportWidth) / static_cast<float>(viewportHeight);
+        projection = perspectiveMatrix(48.0f * pi / 180.0f, aspect, 0.1f, 120.0f);
+        glUseProgram(program);
+        uploadMatrix(projectionLocation, projection);
+    };
+    const auto initialSize = window.getSize();
+    updateViewport(initialSize.x, initialSize.y);
+    uploadMatrix(viewLocation, view);
 
     std::unique_ptr<TexturedModel> model;
-    const GLint frameLocation = glGetUniformLocation(program, "uFrame");
+    std::array<float, 4> frame{};
+    unsigned int modelLoadCount = 0;
     const auto load = [&](const std::filesystem::path& obj, const std::filesystem::path& texture)
     {
         const auto mesh = loadObj(obj);
-        const auto frame = modelFrame(mesh);
-        model = std::make_unique<TexturedModel>(mesh, texture);
-        glUniform4fv(frameLocation, 1, frame.data());
+        const auto newFrame = modelFrame(mesh);
+        auto newModel = std::make_unique<TexturedModel>(mesh, texture);
+        model = std::move(newModel);
+        frame = newFrame;
+        ++modelLoadCount;
         std::cout << "Loaded " << obj.filename().u8string() << " with " << texture.filename().u8string() << '\n'
                   << "OBJ polygons: " << mesh.polygonCount << '\n'
-                  << "Triangles: " << mesh.indices.size() / 3 << '\n' << std::flush;
+                  << "Triangles: " << mesh.indices.size() / 3 << '\n'
+                  << "Active TexturedModel uploads: 1; shared by " << bodies.size() << " instances"
+                  << (modelLoadCount == 1 ? " (created once at startup)" : " (shared model replaced)")
+                  << '\n' << std::flush;
     };
+
+    // Один набор VAO/VBO/EBO и одна текстура используются всеми шестью телами.
     load(assets / "toy_plane.obj", assets / "toy_plane.png");
+    OrbitRenderer orbitRenderer;
 
 #ifdef _WIN32
     const HWND owner = window.getNativeHandle();
@@ -210,7 +501,8 @@ void showModel(sf::Window& window, const std::filesystem::path& assets)
     SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(GetStockObject(DEFAULT_GUI_FONT)), TRUE);
 #endif
 
-    window.setFramerateLimit(30);
+    sf::Clock animationClock;
+    window.setFramerateLimit(60);
     bool closing = false;
     while (!closing)
     {
@@ -222,6 +514,8 @@ void showModel(sf::Window& window, const std::filesystem::path& assets)
                 closing = true;
                 break;
             }
+            if (const auto* resized = event->getIf<sf::Event::Resized>())
+                updateViewport(resized->size.x, resized->size.y);
         }
         if (closing)
             break;
@@ -253,9 +547,28 @@ void showModel(sf::Window& window, const std::filesystem::path& assets)
         }
 #endif
 
-        // Очищаем цвет и глубину, рисуем модель и выводим готовый кадр в окно.
+        const float elapsed = animationClock.getElapsedTime().asSeconds();
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-        model->draw();
+
+        // Сначала показываем орбиты, затем экземпляры поверх них.
+        orbitRenderer.draw(projection, view);
+        glUseProgram(program);
+        for (const Body& body : bodies)
+        {
+            const float orbitAngle = body.initialOrbitAngle + elapsed * body.orbitSpeed;
+            const float x = std::cos(orbitAngle) * body.orbitRadius;
+            const float z = std::sin(orbitAngle) * body.orbitRadius;
+            const float spinAngle = body.initialSpinAngle + elapsed * body.spinSpeed;
+
+            const Mat4 modelMatrix = multiply(
+                translationMatrix(x, 0.0f, z),
+                multiply(rotationYMatrix(spinAngle),
+                         multiply(scaleMatrix(body.size * frame[3]),
+                                  translationMatrix(-frame[0], -frame[1], -frame[2]))));
+            // Перед каждым draw() загружаем собственную матрицу текущего экземпляра.
+            uploadMatrix(modelLocation, modelMatrix);
+            model->draw();
+        }
         window.display();
     }
 #ifdef _WIN32
@@ -278,7 +591,7 @@ try
     settings.majorVersion = 3;
     settings.minorVersion = 3;
     settings.attributeFlags = sf::ContextSettings::Core;
-    sf::Window window(sf::VideoMode({1000, 750}), "Lab 13 | Textured OBJ | Esc to close",
+    sf::Window window(sf::VideoMode({1000, 750}), "Lab 13 | Orbits and textured instances | Esc to close",
                       sf::Style::Titlebar | sf::Style::Close, sf::State::Windowed, settings);
     if (!window.isOpen() || !window.setActive())
         throw std::runtime_error("Cannot activate the OpenGL window");
@@ -289,7 +602,7 @@ try
         throw std::runtime_error("OpenGL 3.3 and a depth buffer are required");
 
     std::cout << "OpenGL " << glGetString(GL_VERSION) << '\n';
-    showModel(window, assets);
+    showScene(window, assets);
     return 0;
 }
 catch (const std::exception& error)
